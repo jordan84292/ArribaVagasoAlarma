@@ -6,7 +6,7 @@
 
 **Architecture:** React Native bare workflow (Android only). notifee provides the full-screen alarm notification + foreground service. AsyncStorage holds the alarm list. Three small native Kotlin modules cover what notifee/RN can't: the step-counter sensor bridge, the device-admin receiver/activation flow, and boot-resume (backed by a native SharedPreferences file so it's readable before the JS engine starts).
 
-**Tech Stack:** React Native (bare), TypeScript, Kotlin (Android native modules), notifee, react-native-sound, @react-native-async-storage/async-storage, react-native-document-picker, Jest + @testing-library/react-native.
+**Tech Stack:** React Native (bare), TypeScript, Kotlin (Android native modules), notifee, react-native-sound, @react-native-async-storage/async-storage, @react-native-documents/picker, Jest + @testing-library/react-native.
 
 ## Global Constraints
 
@@ -87,19 +87,75 @@ Expected: `applicationId "com.arribavagaso.app"`
 
 ```bash
 cd ArribaVagaso
-npm install @react-native-async-storage/async-storage react-native-sound react-native-document-picker @notifee/react-native
+npm install @react-native-async-storage/async-storage react-native-sound @react-native-documents/picker @notifee/react-native
+npm install --save-dev @react-native/jest-preset
 ```
 
-- [ ] **Step 4: Build and run on the connected real Android device**
+(`@react-native/jest-preset` isn't a transitive dependency of anything else in the template despite `jest.config.js` referencing it out of the box — install it explicitly or `npx jest` fails immediately with "Preset @react-native/jest-preset not found".)
+
+- [ ] **Step 4: Fix `transformIgnorePatterns` for `@react-native-async-storage`**
+
+The default preset's `transformIgnorePatterns` only whitelists `react-native`/`@react-native(-community)` packages for transformation; `@react-native-async-storage/async-storage` ships untranspiled ESM and needs to be added explicitly, or every test that imports it fails with `SyntaxError: Cannot use import statement outside a module`. Replace the contents of `jest.config.js`:
+
+```javascript
+module.exports = {
+  preset: '@react-native/jest-preset',
+  transformIgnorePatterns: [
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?|@react-native-async-storage)/)',
+  ],
+};
+```
+
+- [ ] **Step 5: On this machine specifically — pin Gradle to JDK 21, not the system JDK 25**
+
+The system `java` on this machine is JDK 25, which is too new for the Android Gradle Plugin's prefab tooling here: a JDK 25 "restricted native access" warning gets printed to a subprocess's output stream and AGP's log parser (`GeneratePrefabPackagesKt.reportErrors`) misreads it as a fatal build error, failing `configureCMakeDebug[<abi>]` on every ABI. Point Gradle at Android Studio's bundled JBR (JDK 21) instead by adding this line to `android/gradle.properties`:
+
+```
+org.gradle.java.home=C\:\\Program Files\\Android\\Android Studio\\jbr
+```
+
+(Adjust the path if Android Studio is installed elsewhere, or if a different real device/environment has a JDK 17–21 already on `PATH` this step may not be needed at all — check `java -version` first.)
+
+- [ ] **Step 6: On this machine specifically — pin the CMake version used for native builds**
+
+The Android SDK here has `cmake/3.31.6` present but renamed to `cmake/3.31.6.disabled` (pre-existing state, not something this plan changes) alongside a working `cmake/3.22.1`. AGP's SDK component scanner still treats 3.31.6 as "the newest installed" and tries to use it, producing an inconsistent-location error and failing the same `configureCMakeDebug` task. Pin the app module to the version that's actually intact, in `android/app/build.gradle`'s `defaultConfig` block:
+
+```groovy
+defaultConfig {
+    applicationId "com.arribavagaso.app"
+    minSdkVersion rootProject.ext.minSdkVersion
+    targetSdkVersion rootProject.ext.targetSdkVersion
+    versionCode 1
+    versionName "1.0"
+    externalNativeBuild {
+        cmake {
+            version "3.22.1"
+        }
+    }
+}
+```
+
+- [ ] **Step 7: Build and run on the connected real Android device**
 
 ```bash
 cd ArribaVagaso
 npx react-native run-android
 ```
 
-Expected: the stock RN welcome screen launches on the user's phone (via USB debugging or wireless adb — coordinate with the user for how the device is connected).
+If `run-android` itself fails to invoke `gradlew.bat` from this shell (a Git-Bash/Windows quoting issue, unrelated to the app), run the equivalent Gradle command directly instead and launch manually:
 
-- [ ] **Step 5: Commit**
+```bash
+cd android
+./gradlew app:installDebug -PreactNativeDevServerPort=8081
+cd ..
+adb reverse tcp:8081 tcp:8081
+npx react-native start &
+adb shell am start -n com.arribavagaso.app/.MainActivity
+```
+
+Expected: the stock RN welcome screen launches on the user's phone (via USB debugging or wireless adb — coordinate with the user for how the device is connected; if the phone's screen is asleep/locked you won't see it over adb alone — ask the user to unlock it and confirm).
+
+- [ ] **Step 8: Commit**
 
 ```bash
 cd ArribaVagaso
@@ -246,7 +302,7 @@ Expected: PASS (4 tests)
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/types/Alarm.ts src/storage/alarmStore.ts src/storage/alarmStore.test.ts
+git add src/types/Alarm.ts src/storage/alarmStore.ts src/storage/alarmStore.test.ts jest.config.js
 git commit -m "Add alarm store with conflict validation"
 ```
 
@@ -1476,7 +1532,7 @@ git commit -m "Add alarm list screen with day/night theme and app icon"
 - Test: `src/screens/AlarmFormScreen.test.tsx`
 
 **Interfaces:**
-- Consumes: `saveAlarm`, `deleteAlarm`, `ConflictError` (Task 2), `scheduleAlarm`, `cancelAlarm` (Task 6), `react-native-document-picker` for mp3 selection.
+- Consumes: `saveAlarm`, `deleteAlarm`, `ConflictError` (Task 2), `scheduleAlarm`, `cancelAlarm` (Task 6), `@react-native-documents/picker` for mp3 selection (`react-native-document-picker` is deprecated upstream — this is its maintained successor, installed in Task 1).
 - Produces: `AlarmFormScreen` component, reads `route.params.alarmId` (optional) to distinguish create vs edit.
 
 - [ ] **Step 1: Write the failing test**
@@ -1516,7 +1572,7 @@ Expected: FAIL — module doesn't exist.
 ```typescript
 import React, {useState} from 'react';
 import {View, Text, StyleSheet, TextInput, Switch, Button, Alert} from 'react-native';
-import DocumentPicker from 'react-native-document-picker';
+import {pick, types} from '@react-native-documents/picker';
 import {v4 as uuidv4} from 'uuid';
 import type {Alarm, Weekday} from '../types/Alarm';
 import {saveAlarm, deleteAlarm, ConflictError} from '../storage/alarmStore';
@@ -1539,7 +1595,7 @@ export default function AlarmFormScreen({navigation, route}: any) {
 
   async function pickAudio() {
     try {
-      const result = await DocumentPicker.pickSingle({type: 'audio/mpeg'});
+      const [result] = await pick({type: [types.audio]});
       setAudioUri(result.uri);
     } catch {
       // user cancelled picker — no-op
