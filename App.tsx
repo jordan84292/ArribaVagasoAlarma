@@ -6,23 +6,100 @@
  */
 
 import { NewAppScreen } from '@react-native/new-app-screen';
-import { useEffect, useState } from 'react';
-import { Button, PermissionsAndroid, Platform, StatusBar, StyleSheet, Text, useColorScheme, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { AppState, Button, PermissionsAndroid, Platform, StatusBar, StyleSheet, Text, useColorScheme, View } from 'react-native';
 import {
   SafeAreaProvider,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import * as StepCounter from './src/native/StepCounter';
 import * as RingingState from './src/native/RingingState';
-import { scheduleAlarm, ensureExactAlarmPermission, nextOccurrenceForDay } from './src/alarms/scheduler';
+import * as AlarmScheduler from './src/native/AlarmScheduler';
+import { loadAlarms, saveAlarm } from './src/storage/alarmStore';
+import { scheduleAlarm, ensureExactAlarmPermission, nextOccurrenceForDay, rescheduleNextWeek } from './src/alarms/scheduler';
+import RingingScreen from './src/screens/RingingScreen';
+import type { Weekday } from './src/types/Alarm';
+
+async function beginRinging(
+  alarmId: string,
+  day: Weekday,
+  setRinging: (s: RingingState.RingingStateData) => void,
+) {
+  await AlarmScheduler.clearLaunchAlarm();
+  const alarms = await loadAlarms();
+  const alarm = alarms.find(a => a.id === alarmId);
+  if (!alarm) return;
+  await rescheduleNextWeek(alarmId, day, alarm.time);
+  const useMathFallback = !(await StepCounter.isAvailable());
+  const state: RingingState.RingingStateData = {
+    alarmId: alarm.id,
+    stepGoal: alarm.stepGoal,
+    audioUri: alarm.audioUri,
+    useMathFallback,
+  };
+  await RingingState.setState(state);
+  setRinging(state);
+}
 
 function App() {
   const isDarkMode = useColorScheme() === 'dark';
+  const [ringing, setRinging] = useState<RingingState.RingingStateData | null>(null);
+
+  // Bumped every time this needs re-checking, since Android's onNewIntent
+  // (how a still-running MainActivity learns about a new alarm firing) has
+  // no automatic bridge to a mounted React tree — an effect with an empty
+  // dependency array only ever runs once, on the original mount, and would
+  // silently miss every later alarm fired while the app was merely
+  // backgrounded/locked rather than fully killed. AppState becoming
+  // 'active' again is what actually signals "check now."
+  const [checkTrigger, setCheckTrigger] = useState(0);
+  const appState = useRef(AppState.currentState);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', nextState => {
+      if (appState.current !== 'active' && nextState === 'active') {
+        setCheckTrigger(n => n + 1);
+      }
+      appState.current = nextState;
+    });
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
+    // Cold start via reboot (BootReceiver) or an already-fired alarm: trust
+    // persisted state first, since it survives process death.
+    RingingState.getState().then(existing => {
+      if (existing) {
+        setRinging(existing);
+        return;
+      }
+      // Cold start, or a still-running app brought back via onNewIntent, from
+      // AlarmFireReceiver's startActivity launch.
+      AlarmScheduler.getLaunchAlarm().then(launch => {
+        if (launch) {
+          beginRinging(launch.alarmId, launch.day as Weekday, setRinging);
+        }
+      });
+    });
+  }, [checkTrigger]);
+
+  function onDismissed() {
+    setRinging(null);
+  }
 
   return (
     <SafeAreaProvider>
       <StatusBar barStyle={isDarkMode ? 'light-content' : 'dark-content'} />
-      <AppContent />
+      {ringing ? (
+        <RingingScreen
+          alarmId={ringing.alarmId}
+          stepGoal={ringing.stepGoal}
+          audioUri={ringing.audioUri}
+          onDismissed={onDismissed}
+        />
+      ) : (
+        <AppContent />
+      )}
     </SafeAreaProvider>
   );
 }
@@ -90,14 +167,25 @@ function AppContent() {
     const computed = nextOccurrenceForDay(time, day);
     setTarget(computed);
     setTargetInfo(`pedido time=${time} day=${day} -> calculado=${computed.toString()}`);
-    await scheduleAlarm({
+    const alarm = {
       id: 'debug-scheduled-alarm',
       time,
       days: [day],
       enabled: true,
       audioUri: '',
-      stepGoal: 10,
-    });
+      stepGoal: 5,
+    };
+    // Debug-only: beginRinging() looks the firing alarm up in the real store
+    // by id, so the test alarm needs to actually be saved there too.
+    await saveAlarm(alarm as any);
+    await scheduleAlarm(alarm as any);
+  }
+
+  const [debugInfo, setDebugInfo] = useState<string>('-');
+  async function testDebugLaunchAndStore() {
+    const launch = await AlarmScheduler.getLaunchAlarm();
+    const alarms = await loadAlarms();
+    setDebugInfo(`launch=${JSON.stringify(launch)} store=${JSON.stringify(alarms)}`);
   }
 
   const [countdown, setCountdown] = useState<string>('-');
@@ -129,6 +217,8 @@ function AppContent() {
         <Button title="2) Programar alarma (~1 min)" onPress={testScheduleAlarm} />
         <Text>{targetInfo}</Text>
         <Text>Faltan: {countdown}</Text>
+        <Button title="Ver launchAlarm + store" onPress={testDebugLaunchAndStore} />
+        <Text>{debugInfo}</Text>
       </View>
       <NewAppScreen
         templateFileName="App.tsx"

@@ -1584,6 +1584,59 @@ export default function App() {
 
 Note: `AlarmListScreen` doesn't exist until Task 10 — for this task, stub it with a one-line placeholder component (`function AlarmListScreen() { return null; }`) in the same file so `App.tsx` compiles; Task 10 replaces the stub with the real import.
 
+> **Critical addition found during manual device testing:** the `useEffect(..., [])` above only runs once, on the very first mount. When `MainActivity` is still alive in memory and Android delivers a new alarm via `onNewIntent` (rather than a fresh `onCreate`), nothing tells the already-running React tree to re-check `AlarmScheduler.getLaunchAlarm()` — the app woke the screen (confirmed via `wakeUpIfAlarmLaunch()`, Task 6) but kept showing whatever it was already displaying instead of `RingingScreen`. Fix: add an `AppState` listener that re-runs the check whenever the app transitions to `'active'` (which reliably fires on every resume, cold or warm), and add a native `clearLaunchAlarm()` so a consumed launch intent's extras don't get re-read and re-trigger ringing on the *next* `'active'` transition after a normal dismiss:
+
+```typescript
+// AlarmSchedulerModule.kt — add alongside getLaunchAlarm()
+@ReactMethod
+fun clearLaunchAlarm(promise: Promise) {
+    reactApplicationContext.currentActivity?.intent?.let {
+        it.removeExtra("alarmId")
+        it.removeExtra("day")
+    }
+    promise.resolve(null)
+}
+```
+
+```typescript
+// src/native/AlarmScheduler.ts — add
+export function clearLaunchAlarm(): Promise<void> {
+  return Native.clearLaunchAlarm();
+}
+```
+
+```typescript
+// App.tsx — replace the single mount-only useEffect with:
+const [checkTrigger, setCheckTrigger] = useState(0);
+const appState = useRef(AppState.currentState);
+
+useEffect(() => {
+  const subscription = AppState.addEventListener('change', nextState => {
+    if (appState.current !== 'active' && nextState === 'active') {
+      setCheckTrigger(n => n + 1);
+    }
+    appState.current = nextState;
+  });
+  return () => subscription.remove();
+}, []);
+
+useEffect(() => {
+  RingingState.getState().then(existing => {
+    if (existing) {
+      setRinging(existing);
+      return;
+    }
+    AlarmScheduler.getLaunchAlarm().then(launch => {
+      if (launch) {
+        beginRinging(launch.alarmId, launch.day as Weekday, setRinging);
+      }
+    });
+  });
+}, [checkTrigger]);
+```
+
+And `beginRinging` calls `await AlarmScheduler.clearLaunchAlarm();` as its first line, before doing anything else, so the consumed launch can't be re-read.
+
 - [ ] **Step 4: Manually verify on the real device**
 
 Schedule a real alarm (per Task 6's manual check) and let it fire: confirm the full-screen `RingingScreen` opens automatically from a killed-app state, `RingingState.getState()` reflects it while ringing, and reaching the goal or finishing the quiz dismisses it and clears the state (`RingingState.getState()` returns `null` afterward). Then repeat the Task 8 reboot test end-to-end: let an alarm fire, power off the phone before finishing it, power back on, and confirm the app relaunches straight into `RingingScreen` with the same alarm.

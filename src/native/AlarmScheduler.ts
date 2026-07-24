@@ -26,3 +26,7 @@ export interface LaunchAlarm {
 export function getLaunchAlarm(): Promise<LaunchAlarm | null> {
   return Native.getLaunchAlarm();
 }
+
+export function clearLaunchAlarm(): Promise<void> {
+  return Native.clearLaunchAlarm();
+}

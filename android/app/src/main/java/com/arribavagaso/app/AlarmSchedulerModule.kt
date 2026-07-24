@@ -77,4 +77,17 @@ class AlarmSchedulerModule(reactContext: ReactApplicationContext) :
         map.putString("day", day)
         promise.resolve(map)
     }
+
+    // The activity's intent extras stick around until a new intent replaces
+    // them — without clearing them once consumed, every later AppState
+    // 'active' re-check (see App.tsx) would re-read the same alarm and
+    // restart ringing right after it was just dismissed.
+    @ReactMethod
+    fun clearLaunchAlarm(promise: Promise) {
+        reactApplicationContext.currentActivity?.intent?.let {
+            it.removeExtra("alarmId")
+            it.removeExtra("day")
+        }
+        promise.resolve(null)
+    }
 }
