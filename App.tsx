@@ -3,36 +3,42 @@
  * @format
  */
 
-import { NewAppScreen } from '@react-native/new-app-screen';
 import { useEffect, useRef, useState } from 'react';
-import { AppState, Button, PermissionsAndroid, Platform, StatusBar, StyleSheet, Text, useColorScheme, View } from 'react-native';
-import {
-  SafeAreaProvider,
-  useSafeAreaInsets,
-} from 'react-native-safe-area-context';
+import { AppState, StatusBar, StyleSheet, useColorScheme, View } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import * as StepCounter from './src/native/StepCounter';
 import * as RingingState from './src/native/RingingState';
+import * as RingingServiceControl from './src/native/RingingService';
 import * as AlarmScheduler from './src/native/AlarmScheduler';
 import { loadAlarms, saveAlarm } from './src/storage/alarmStore';
-import { scheduleAlarm, ensureExactAlarmPermission, nextOccurrenceForDay, rescheduleNextWeek } from './src/alarms/scheduler';
+import { isOnboardingComplete } from './src/storage/onboarding';
+import { rescheduleAll, rescheduleNextWeek, ONCE_TAG } from './src/alarms/scheduler';
 import RingingScreen from './src/screens/RingingScreen';
 import AlarmListScreen from './src/screens/AlarmListScreen';
+import AlarmFormScreen from './src/screens/AlarmFormScreen';
+import OnboardingScreen from './src/screens/OnboardingScreen';
 import type { Weekday } from './src/types/Alarm';
 
 const Stack = createNativeStackNavigator();
 
 async function beginRinging(
   alarmId: string,
-  day: Weekday,
+  day: string,
   setRinging: (s: RingingState.RingingStateData) => void,
 ) {
   await AlarmScheduler.clearLaunchAlarm();
   const alarms = await loadAlarms();
   const alarm = alarms.find(a => a.id === alarmId);
   if (!alarm) return;
-  await rescheduleNextWeek(alarmId, day, alarm.time);
+  if (day === ONCE_TAG) {
+    // No days picked means "ring once" — turn it off instead of rearming
+    // for next week, so it doesn't silently start repeating daily.
+    await saveAlarm({ ...alarm, enabled: false });
+  } else {
+    await rescheduleNextWeek(alarmId, day as Weekday, alarm.time);
+  }
   const useMathFallback = !(await StepCounter.isAvailable());
   const state: RingingState.RingingStateData = {
     alarmId: alarm.id,
@@ -41,12 +47,23 @@ async function beginRinging(
     useMathFallback,
   };
   await RingingState.setState(state);
+  // From here on, the native foreground service owns the sound + step
+  // counting — it keeps ringing even if this app gets closed or the JS
+  // side dies, which nothing driven from RingingScreen alone could do.
+  await RingingServiceControl.start(alarm.stepGoal, alarm.audioUri);
   setRinging(state);
 }
 
 function App() {
   const isDarkMode = useColorScheme() === 'dark';
   const [ringing, setRinging] = useState<RingingState.RingingStateData | null>(null);
+  const [initialRoute, setInitialRoute] = useState<'Onboarding' | 'AlarmList' | null>(null);
+
+  useEffect(() => {
+    isOnboardingComplete().then(complete => {
+      setInitialRoute(complete ? 'AlarmList' : 'Onboarding');
+    });
+  }, []);
 
   // Bumped every time this needs re-checking, since Android's onNewIntent
   // (how a still-running MainActivity learns about a new alarm firing) has
@@ -73,6 +90,13 @@ function App() {
     // persisted state first, since it survives process death.
     RingingState.getState().then(existing => {
       if (existing) {
+        // Safety net, not the normal path: the service is almost always
+        // already running by now (started when the alarm first fired, or
+        // by BootReceiver after a reboot) — this just re-arms it in the
+        // rare case it isn't (e.g. the whole app was force-stopped from
+        // Android Settings, which also kills foreground services but
+        // leaves this persisted state behind). Idempotent if already running.
+        RingingServiceControl.start(existing.stepGoal, existing.audioUri);
         setRinging(existing);
         return;
       }
@@ -80,7 +104,13 @@ function App() {
       // AlarmFireReceiver's startActivity launch.
       AlarmScheduler.getLaunchAlarm().then(launch => {
         if (launch) {
-          beginRinging(launch.alarmId, launch.day as Weekday, setRinging);
+          beginRinging(launch.alarmId, launch.day, setRinging);
+        } else {
+          // Android wipes every AlarmManager entry on reboot, and nothing
+          // else restores them — BootReceiver launches this same cold-start
+          // path specifically so this branch runs and re-arms whatever is
+          // still enabled in storage.
+          loadAlarms().then(rescheduleAll);
         }
       });
     });
@@ -100,141 +130,20 @@ function App() {
           audioUri={ringing.audioUri}
           onDismissed={onDismissed}
         />
+      ) : initialRoute === null ? (
+        <View style={styles.container} />
       ) : (
         <NavigationContainer>
-          <Stack.Navigator screenOptions={{ headerShown: false }}>
+          <Stack.Navigator
+            initialRouteName={initialRoute}
+            screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="Onboarding" component={OnboardingScreen} />
             <Stack.Screen name="AlarmList" component={AlarmListScreen} />
-            <Stack.Screen name="AlarmForm" component={AlarmFormStub} />
-            <Stack.Screen name="Debug" component={DebugScreen} />
+            <Stack.Screen name="AlarmForm" component={AlarmFormScreen} />
           </Stack.Navigator>
         </NavigationContainer>
       )}
     </SafeAreaProvider>
-  );
-}
-
-// TEMPORARY: AlarmFormScreen doesn't exist until Task 11.
-function AlarmFormStub() {
-  return null;
-}
-
-function DebugScreen() {
-  const safeAreaInsets = useSafeAreaInsets();
-  const [steps, setSteps] = useState<number | null>(null);
-  const [available, setAvailable] = useState<boolean | null>(null);
-
-  // TEMPORARY debug UI for Task 4 (native step counter) manual verification.
-  async function testStepCounter() {
-    if (Platform.OS === 'android') {
-      await PermissionsAndroid.request(
-        PermissionsAndroid.PERMISSIONS.ACTIVITY_RECOGNITION,
-      );
-    }
-    const isAvail = await StepCounter.isAvailable();
-    setAvailable(isAvail);
-    if (isAvail) {
-      await StepCounter.start(setSteps);
-    }
-  }
-
-  const [ringingState, setRingingState] = useState<string>('-');
-
-  // TEMPORARY debug UI for Task 5 (native ringing-state module) manual
-  // verification.
-  async function testSetRingingState() {
-    await RingingState.setState({
-      alarmId: 'debug-alarm',
-      stepGoal: 50,
-      audioUri: 'file://debug.mp3',
-      useMathFallback: false,
-    });
-    setRingingState(JSON.stringify(await RingingState.getState()));
-  }
-  async function testGetRingingState() {
-    setRingingState(JSON.stringify(await RingingState.getState()));
-  }
-  async function testClearRingingState() {
-    await RingingState.clearState();
-    setRingingState(JSON.stringify(await RingingState.getState()));
-  }
-
-  // TEMPORARY debug UI for Task 6 (alarm scheduling) manual verification.
-  async function testEnsureAlarmPermission() {
-    await ensureExactAlarmPermission();
-  }
-  const [targetInfo, setTargetInfo] = useState<string>('-');
-  const [target, setTarget] = useState<Date | null>(null);
-  async function testScheduleAlarm() {
-    // The real Alarm model only has minute precision ("HH:mm") since that's
-    // all a daily alarm needs — so the fastest a same-minute test can safely
-    // land in a *different, still-future* minute is ~65s out (avoids the
-    // edge case where truncating to the current minute is already past).
-    const now = new Date(Date.now() + 65 * 1000);
-    const day = (['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][now.getDay()]) as any;
-    const time = `${String(now.getHours()).padStart(2, '0')}:${String(
-      now.getMinutes(),
-    ).padStart(2, '0')}`;
-    const computed = nextOccurrenceForDay(time, day);
-    setTarget(computed);
-    setTargetInfo(`pedido time=${time} day=${day} -> calculado=${computed.toString()}`);
-    const alarm = {
-      id: 'debug-scheduled-alarm',
-      time,
-      days: [day],
-      enabled: true,
-      audioUri: '',
-      stepGoal: 5,
-    };
-    // Debug-only: beginRinging() looks the firing alarm up in the real store
-    // by id, so the test alarm needs to actually be saved there too.
-    await saveAlarm(alarm as any);
-    await scheduleAlarm(alarm as any);
-  }
-
-  const [debugInfo, setDebugInfo] = useState<string>('-');
-  async function testDebugLaunchAndStore() {
-    const launch = await AlarmScheduler.getLaunchAlarm();
-    const alarms = await loadAlarms();
-    setDebugInfo(`launch=${JSON.stringify(launch)} store=${JSON.stringify(alarms)}`);
-  }
-
-  const [countdown, setCountdown] = useState<string>('-');
-  useEffect(() => {
-    if (!target) return;
-    const interval = setInterval(() => {
-      const diffMs = target.getTime() - Date.now();
-      if (diffMs <= 0) {
-        setCountdown('YA (deberia estar sonando)');
-        return;
-      }
-      const totalSec = Math.floor(diffMs / 1000);
-      setCountdown(`${Math.floor(totalSec / 60)}m ${totalSec % 60}s`);
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [target]);
-
-  return (
-    <View style={styles.container}>
-      <View style={{ padding: 16 }}>
-        <Button title="Probar contador de pasos" onPress={testStepCounter} />
-        <Text>Disponible: {String(available)}</Text>
-        <Text>Pasos: {steps ?? '-'}</Text>
-        <Button title="Set ringing state" onPress={testSetRingingState} />
-        <Button title="Get ringing state" onPress={testGetRingingState} />
-        <Button title="Clear ringing state" onPress={testClearRingingState} />
-        <Text>Ringing state: {ringingState}</Text>
-        <Button title="1) Asegurar permiso de alarmas" onPress={testEnsureAlarmPermission} />
-        <Button title="2) Programar alarma (~1 min)" onPress={testScheduleAlarm} />
-        <Text>{targetInfo}</Text>
-        <Text>Faltan: {countdown}</Text>
-        <Button title="Ver launchAlarm + store" onPress={testDebugLaunchAndStore} />
-        <Text>{debugInfo}</Text>
-      </View>
-      <NewAppScreen
-        templateFileName="App.tsx"
-        safeAreaInsets={safeAreaInsets}
-      />
-    </View>
   );
 }
 

@@ -4,11 +4,9 @@ import {useFocusEffect} from '@react-navigation/native';
 import type {Alarm} from '../types/Alarm';
 import {loadAlarms, saveAlarm} from '../storage/alarmStore';
 import {scheduleAlarm, cancelAlarm} from '../alarms/scheduler';
-
-function isNightTime(): boolean {
-  const hour = new Date().getHours();
-  return hour < 6 || hour >= 20;
-}
+import {formatTime12, isNightHour, isCurrentlyNight} from '../utils/time';
+import {getDayNightTheme} from '../theme/dayNightTheme';
+import SkyIllustration from '../components/SkyIllustration';
 
 const DAY_LABEL: Record<string, string> = {
   mon: 'Lun',
@@ -21,6 +19,7 @@ const DAY_LABEL: Record<string, string> = {
 };
 
 function formatDays(days: Alarm['days']): string {
+  if (days.length === 0) return 'Una vez';
   const all = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
   const weekdays = ['mon', 'tue', 'wed', 'thu', 'fri'];
   const isEveryDay = all.every(d => days.includes(d as any));
@@ -33,7 +32,6 @@ function formatDays(days: Alarm['days']): string {
 
 export default function AlarmListScreen({navigation}: any) {
   const [alarms, setAlarms] = useState<Alarm[]>([]);
-  const night = isNightTime();
 
   const refresh = useCallback(() => {
     loadAlarms().then(setAlarms);
@@ -52,89 +50,94 @@ export default function AlarmListScreen({navigation}: any) {
     refresh();
   }
 
-  const theme = night
-    ? {
-        bg: '#0b1024',
-        card: '#1c2140',
-        text: '#ffffff',
-        subtext: '#a9a9c9',
-        accent: '#7c6ff0',
-        greeting: 'Buenas noches',
-      }
-    : {
-        bg: '#fdf3df',
-        card: '#ffffff',
-        text: '#1a3a1a',
-        subtext: '#5f7a5f',
-        accent: '#2e8b57',
-        greeting: '¡Buenos días!',
-      };
-
   const nextAlarm = alarms
     .filter(a => a.enabled)
     .sort((a, b) => a.time.localeCompare(b.time))[0];
 
+  // Design follows the NEXT alarm's time of day, not the current wall clock —
+  // matches design/reference-ui.jpg ("el diseño cambia según la hora de tu
+  // próxima alarma"). Falls back to current time when there is no alarm set.
+  const night = nextAlarm ? isNightHour(nextAlarm.time) : isCurrentlyNight();
+  const theme = getDayNightTheme(night);
+
   return (
     <View style={[styles.container, {backgroundColor: theme.bg}]}>
-      <View style={styles.header}>
-        <Text style={[styles.title, {color: theme.text}]}>Alarma</Text>
-        <TouchableOpacity
-          style={[styles.addButton, {backgroundColor: theme.accent}]}
-          onPress={() => navigation.navigate('AlarmForm')}>
-          <Text style={styles.addButtonText}>+</Text>
-        </TouchableOpacity>
-      </View>
-
-      {nextAlarm ? (
-        <View style={styles.nextAlarmBlock}>
-          <Text style={[styles.nextAlarmLabel, {color: theme.subtext}]}>
-            Próxima alarma
-          </Text>
-          <Text style={[styles.nextAlarmTime, {color: theme.text}]}>
-            {nextAlarm.time}
-          </Text>
-          <Text style={[styles.greeting, {color: theme.subtext}]}>
-            {theme.greeting}
-          </Text>
-        </View>
-      ) : null}
-
-      <Text style={[styles.sectionLabel, {color: theme.subtext}]}>
-        Mis alarmas
-      </Text>
-
-      <FlatList
-        data={alarms}
-        keyExtractor={a => a.id}
-        contentContainerStyle={styles.list}
-        renderItem={({item}) => (
+      <View style={styles.content}>
+        <View style={styles.header}>
+          <Text style={[styles.title, {color: theme.text}]}>Alarma</Text>
           <TouchableOpacity
-            style={[styles.row, {backgroundColor: theme.card}]}
-            onPress={() => navigation.navigate('AlarmForm', {alarmId: item.id})}>
-            <View>
-              <Text style={[styles.time, {color: theme.text}]}>{item.time}</Text>
-              <Text style={{color: theme.subtext}}>{formatDays(item.days)}</Text>
-            </View>
-            <Switch value={item.enabled} onValueChange={() => toggle(item)} />
+            style={[styles.addButton, {backgroundColor: theme.accent}]}
+            onPress={() => navigation.navigate('AlarmForm')}>
+            <Text style={styles.addButtonText}>+</Text>
           </TouchableOpacity>
-        )}
-      />
-      {/* TEMPORARY: link to the debug tools screen, removed once Tasks 7/8/13 are verified. */}
-      <TouchableOpacity onPress={() => navigation.navigate('Debug')}>
-        <Text style={[styles.debugLink, {color: theme.subtext}]}>debug</Text>
-      </TouchableOpacity>
+        </View>
+
+        <View style={styles.illustrationWrap}>
+          <SkyIllustration night={night} />
+          {nextAlarm ? (
+            <View style={styles.nextAlarmOverlay}>
+              <Text style={[styles.nextAlarmLabel, {color: theme.overlaySubtext}]}>
+                Próxima alarma
+              </Text>
+              <Text style={[styles.nextAlarmTime, {color: theme.overlayText}]}>
+                {formatTime12(nextAlarm.time)}
+              </Text>
+              <Text style={[styles.greeting, {color: theme.overlaySubtext}]}>
+                {theme.greeting}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
+        <Text style={[styles.sectionLabel, {color: theme.subtext}]}>
+          Mis alarmas
+        </Text>
+
+        <FlatList
+          data={alarms}
+          keyExtractor={a => a.id}
+          contentContainerStyle={styles.list}
+          renderItem={({item}) => (
+            <TouchableOpacity
+              style={[styles.row, {backgroundColor: theme.card}]}
+              onPress={() => navigation.navigate('AlarmForm', {alarmId: item.id})}>
+              <View>
+                <Text style={[styles.time, {color: theme.text}]}>
+                  {formatTime12(item.time)}
+                </Text>
+                <Text style={{color: theme.subtext}}>{formatDays(item.days)}</Text>
+              </View>
+              <Switch
+                style={styles.switch}
+                value={item.enabled}
+                onValueChange={() => toggle(item)}
+                trackColor={{false: '#c6c6d4', true: theme.accent}}
+                thumbColor="#ffffff"
+                ios_backgroundColor="#c6c6d4"
+              />
+            </TouchableOpacity>
+          )}
+        />
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {flex: 1, paddingTop: 56, paddingHorizontal: 20},
+  container: {flex: 1},
+  content: {flex: 1, paddingTop: 56, paddingHorizontal: 20},
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  title: {fontSize: 34, fontWeight: 'bold'},
+  // Explicit width is load-bearing: on this device, Yoga's automatic
+  // intrinsic-width measurement for BOLD text undercounts by roughly one
+  // trailing character, so the laid-out box itself is too narrow and the
+  // last character never gets drawn (confirmed with a temporary red
+  // background — the box visibly ended at "Alarm", before "a"). A fixed
+  // width bypasses that broken auto-measurement entirely.
+  title: {fontSize: 34, fontWeight: 'bold', width: 220},
   addButton: {
     width: 40,
     height: 40,
@@ -143,11 +146,18 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   addButtonText: {color: '#fff', fontSize: 22, fontWeight: 'bold', lineHeight: 24},
-  nextAlarmBlock: {marginTop: 24},
-  nextAlarmLabel: {fontSize: 14},
-  nextAlarmTime: {fontSize: 44, fontWeight: 'bold', marginTop: 4},
-  greeting: {fontSize: 15, marginTop: 4},
-  sectionLabel: {fontSize: 14, marginTop: 28, marginBottom: 8},
+  illustrationWrap: {
+    marginTop: 16,
+    height: 220,
+    borderRadius: 24,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  nextAlarmOverlay: {position: 'absolute', left: 16, bottom: 16},
+  nextAlarmLabel: {fontSize: 13},
+  nextAlarmTime: {fontSize: 38, fontWeight: 'bold', marginTop: 2, width: 260},
+  greeting: {fontSize: 14, marginTop: 2},
+  sectionLabel: {fontSize: 14, marginTop: 24, marginBottom: 8},
   list: {paddingBottom: 24},
   row: {
     flexDirection: 'row',
@@ -157,6 +167,9 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     marginBottom: 12,
   },
-  time: {fontSize: 24, fontWeight: '600'},
-  debugLink: {textAlign: 'center', fontSize: 12, paddingVertical: 8},
+  time: {fontSize: 24, fontWeight: '600', width: 170},
+  // Scaled up (and given room via marginLeft) so the tap target is bigger —
+  // the switch sat close enough to the row's edge that taps meant to hit it
+  // sometimes landed on the row instead, opening the edit screen by mistake.
+  switch: {transform: [{scale: 1.3}], marginLeft: 8},
 });

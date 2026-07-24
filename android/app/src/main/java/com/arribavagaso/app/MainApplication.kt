@@ -20,6 +20,10 @@ class MainApplication : Application(), ReactApplication {
           add(RingingStatePackage())
           add(DeviceAdminPackage())
           add(AlarmSchedulerPackage())
+          add(PowerPackage())
+          add(LockTaskPackage())
+          add(MotoActionsPackage())
+          add(RingingServicePackage())
         },
     )
   }

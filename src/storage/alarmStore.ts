@@ -37,8 +37,13 @@ export async function saveAlarm(alarm: Alarm): Promise<void> {
   if (hasConflict(alarms, alarm)) {
     throw new ConflictError();
   }
-  const next = alarms.filter(a => a.id !== alarm.id);
-  next.push(alarm);
+  // map-in-place (not filter+push) so editing/toggling an alarm keeps its
+  // position in the list — filter+push was re-appending the edited alarm at
+  // the end, which visually swapped it with its neighbor on every toggle.
+  const exists = alarms.some(a => a.id === alarm.id);
+  const next = exists
+    ? alarms.map(a => (a.id === alarm.id ? alarm : a))
+    : [...alarms, alarm];
   await persist(next);
 }
 

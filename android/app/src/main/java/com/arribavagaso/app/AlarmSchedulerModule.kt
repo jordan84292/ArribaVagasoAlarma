@@ -49,12 +49,20 @@ class AlarmSchedulerModule(reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun schedule(alarmId: String, day: String, timestamp: Double, promise: Promise) {
-        alarmManager().setExactAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            timestamp.toLong(),
-            pendingIntent(alarmId, day),
-        )
-        promise.resolve(null)
+        try {
+            alarmManager().setExactAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                timestamp.toLong(),
+                pendingIntent(alarmId, day),
+            )
+            promise.resolve(null)
+        } catch (e: SecurityException) {
+            // Android 13+ revokes SCHEDULE_EXACT_ALARM by default until the
+            // user grants "Alarms & reminders" in Settings — without this
+            // catch, that throws all the way up as an unhandled native
+            // exception instead of a promise rejection the JS side can act on.
+            promise.reject("EXACT_ALARM_NOT_PERMITTED", e)
+        }
     }
 
     @ReactMethod
@@ -89,5 +97,26 @@ class AlarmSchedulerModule(reactContext: ReactApplicationContext) :
             it.removeExtra("day")
         }
         promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun getLastFired(promise: Promise) {
+        val raw = reactApplicationContext
+            .getSharedPreferences(FIRE_LOG_PREFS, android.content.Context.MODE_PRIVATE)
+            .getString(FIRE_LOG_KEY, null)
+        if (raw == null) {
+            promise.resolve(null)
+            return
+        }
+        val parts = raw.split("|")
+        if (parts.size != 3) {
+            promise.resolve(null)
+            return
+        }
+        val map = Arguments.createMap()
+        map.putString("alarmId", parts[0])
+        map.putString("day", parts[1])
+        map.putDouble("timestamp", parts[2].toDouble())
+        promise.resolve(map)
     }
 }

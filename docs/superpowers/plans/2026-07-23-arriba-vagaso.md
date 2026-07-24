@@ -93,15 +93,15 @@ npm install --save-dev @react-native/jest-preset
 
 (`@react-native/jest-preset` isn't a transitive dependency of anything else in the template despite `jest.config.js` referencing it out of the box — install it explicitly or `npx jest` fails immediately with "Preset @react-native/jest-preset not found".)
 
-- [ ] **Step 4: Fix `transformIgnorePatterns` for `@react-native-async-storage`**
+- [ ] **Step 4: Fix `transformIgnorePatterns` for `@react-native-async-storage` (and later, `@react-native-documents`)**
 
-The default preset's `transformIgnorePatterns` only whitelists `react-native`/`@react-native(-community)` packages for transformation; `@react-native-async-storage/async-storage` ships untranspiled ESM and needs to be added explicitly, or every test that imports it fails with `SyntaxError: Cannot use import statement outside a module`. Replace the contents of `jest.config.js`:
+The default preset's `transformIgnorePatterns` only whitelists `react-native`/`@react-native(-community)` packages for transformation; `@react-native-async-storage/async-storage` ships untranspiled ESM and needs to be added explicitly, or every test that imports it fails with `SyntaxError: Cannot use import statement outside a module`. `@react-native-documents/picker`, `@react-navigation/*` (Task 10), and `uuid` (Task 11) have the same problem — add all four now to avoid repeated round-trips. Replace the contents of `jest.config.js`:
 
 ```javascript
 module.exports = {
   preset: '@react-native/jest-preset',
   transformIgnorePatterns: [
-    'node_modules/(?!((jest-)?react-native|@react-native(-community)?|@react-native-async-storage)/)',
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?|@react-native-async-storage|@react-native-documents|@react-navigation|uuid)/)',
   ],
 };
 ```
@@ -1994,11 +1994,20 @@ const styles = StyleSheet.create({
 });
 ```
 
-- [ ] **Step 4: Install the `uuid` dependency**
+- [ ] **Step 4: Install the `uuid` dependency, plus the crypto polyfill it needs on Hermes**
 
 ```bash
-npm install uuid
+npm install uuid react-native-get-random-values
 npm install --save-dev @types/uuid
+```
+
+`uuid`'s `v4()` calls `crypto.getRandomValues()`, which Hermes doesn't provide out of the box — without the polyfill, saving a new alarm throws `ReferenceError: Property 'crypto' doesn't exist` (confirmed on-device). Add the polyfill as the very first import in `index.js`, before anything else:
+
+```javascript
+// index.js
+import 'react-native-get-random-values';
+import { AppRegistry } from 'react-native';
+// ...rest of the file unchanged
 ```
 
 - [ ] **Step 5: Replace the `App.tsx` stub with the real import**
