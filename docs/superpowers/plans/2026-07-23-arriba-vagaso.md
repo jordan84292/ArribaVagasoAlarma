@@ -730,29 +730,283 @@ git commit -m "Add native ringing-state persistence module"
 
 ---
 
-### Task 6: Alarm scheduling via notifee
+### Task 6: Native alarm scheduling (AlarmManager + BroadcastReceiver)
 
 **Files:**
+- Create: `android/app/src/main/java/com/arribavagaso/app/AlarmSchedulerModule.kt`
+- Create: `android/app/src/main/java/com/arribavagaso/app/AlarmSchedulerPackage.kt`
+- Create: `android/app/src/main/java/com/arribavagaso/app/AlarmFireReceiver.kt`
+- Modify: `android/app/src/main/java/com/arribavagaso/app/MainApplication.kt` (register package)
+- Modify: `android/app/src/main/java/com/arribavagaso/app/MainActivity.kt` (wake screen when launched for an alarm — see below)
+- Modify: `android/app/src/main/AndroidManifest.xml` (register receiver, `SCHEDULE_EXACT_ALARM` + `WAKE_LOCK` permissions)
+- Create: `src/native/AlarmScheduler.ts`
 - Create: `src/alarms/scheduler.ts`
 - Test: manual, on real device (exact alarms can't be meaningfully unit tested)
 
 **Interfaces:**
-- Consumes: `Alarm` type (Task 2), `@notifee/react-native`.
+- Consumes: `Alarm` type (Task 2).
 - Produces:
   - `scheduleAlarm(alarm: Alarm): Promise<void>`
   - `cancelAlarm(alarmId: string): Promise<void>`
   - `rescheduleAll(alarms: Alarm[]): Promise<void>`
+  - `rescheduleNextWeek(alarmId: string, day: Weekday, time: string): Promise<void>` — called from Task 9's launch handler to keep the weekly cycle going after each ring.
+  - `nextOccurrenceForDay(time: string, day: Weekday): Date`
   - `ensureExactAlarmPermission(): Promise<void>`
+  - Native `AlarmScheduler.getLaunchAlarm(): Promise<{alarmId: string; day: string} | null>` — Task 9 calls this on app start to detect "was I just launched by the alarm firing?"
 
-- [ ] **Step 1: Write `src/alarms/scheduler.ts`**
+> **Why pure native instead of notifee for the firing path:** the original design (see git history) scheduled one-shot notifee trigger notifications with a `fullScreenAction`. Manual device testing (Android 14, real hardware) first found notifee's `repeatFrequency: WEEKLY` pushes the first fire a full week out (fixed by moving to one-shot-per-day triggers, rescheduled on each fire) — but even after that fix, extensive logcat/`dumpsys alarm` verification showed a *reproducible* failure exactly when the alarm fires while the phone has been locked for a while: `NotificationService: Cannot find enqueued record for key: ...` right after the foreground service starts, and the full-screen presentation never appears. The underlying `AlarmManager` timer, the `SCHEDULE_EXACT_ALARM` permission, and the OS's willingness to launch our activity over the keyguard (`BAL_ALLOW_PERMISSION` / `START_DELIVERED_TO_TOP` in `dumpsys`) were all confirmed working — the failure was specifically inside notifee's notification-based trigger path. Removing notifee from this path entirely — `AlarmManager.setExactAndAllowWhileIdle` → a plain `BroadcastReceiver` → `startActivity` on `MainActivity` directly, the same pattern AOSP's own DeskClock alarm app uses — removed the failure point and was confirmed working end-to-end on-device (screen woke from a fully locked/dozing state with no user interaction).
+
+- [ ] **Step 1: Write `AlarmFireReceiver.kt`**
+
+```kotlin
+package com.arribavagaso.app
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+class AlarmFireReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val alarmId = intent.getStringExtra("alarmId") ?: return
+        val day = intent.getStringExtra("day") ?: return
+
+        val launchIntent = Intent(context, MainActivity::class.java)
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP,
+        )
+        launchIntent.putExtra("alarmId", alarmId)
+        launchIntent.putExtra("day", day)
+        context.startActivity(launchIntent)
+    }
+}
+```
+
+- [ ] **Step 2: Write `AlarmSchedulerModule.kt`**
+
+```kotlin
+package com.arribavagaso.app
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Build
+import com.facebook.react.bridge.*
+
+class AlarmSchedulerModule(reactContext: ReactApplicationContext) :
+    ReactContextBaseJavaModule(reactContext) {
+
+    override fun getName() = "AlarmScheduler"
+
+    private fun alarmManager(): AlarmManager =
+        reactApplicationContext.getSystemService(android.content.Context.ALARM_SERVICE) as AlarmManager
+
+    private fun pendingIntent(alarmId: String, day: String): PendingIntent {
+        val intent = Intent(reactApplicationContext, AlarmFireReceiver::class.java)
+        intent.putExtra("alarmId", alarmId)
+        intent.putExtra("day", day)
+        val requestCode = "$alarmId:$day".hashCode()
+        return PendingIntent.getBroadcast(
+            reactApplicationContext,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    @ReactMethod
+    fun canScheduleExactAlarms(promise: Promise) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            promise.resolve(alarmManager().canScheduleExactAlarms())
+        } else {
+            promise.resolve(true)
+        }
+    }
+
+    @ReactMethod
+    fun openExactAlarmSettings(promise: Promise) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val intent = Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+            intent.data = android.net.Uri.parse("package:" + reactApplicationContext.packageName)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            reactApplicationContext.startActivity(intent)
+        }
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun schedule(alarmId: String, day: String, timestamp: Double, promise: Promise) {
+        alarmManager().setExactAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            timestamp.toLong(),
+            pendingIntent(alarmId, day),
+        )
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun cancel(alarmId: String, day: String, promise: Promise) {
+        alarmManager().cancel(pendingIntent(alarmId, day))
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun getLaunchAlarm(promise: Promise) {
+        val activity = reactApplicationContext.currentActivity
+        val alarmId: String? = activity?.intent?.getStringExtra("alarmId")
+        val day: String? = activity?.intent?.getStringExtra("day")
+        if (alarmId == null || day == null) {
+            promise.resolve(null)
+            return
+        }
+        val map = Arguments.createMap()
+        map.putString("alarmId", alarmId)
+        map.putString("day", day)
+        promise.resolve(map)
+    }
+}
+```
+
+- [ ] **Step 3: Write `AlarmSchedulerPackage.kt`**
+
+```kotlin
+package com.arribavagaso.app
+
+import com.facebook.react.ReactPackage
+import com.facebook.react.bridge.NativeModule
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.uimanager.ViewManager
+
+class AlarmSchedulerPackage : ReactPackage {
+    override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
+        listOf(AlarmSchedulerModule(reactContext))
+
+    override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
+        emptyList()
+}
+```
+
+- [ ] **Step 4: Register the package in `MainApplication.kt`**
+
+```kotlin
+override fun getPackages(): List<ReactPackage> =
+    PackageList(this).packages.apply {
+        add(StepCounterPackage())
+        add(RingingStatePackage())
+        add(DeviceAdminPackage())
+        add(AlarmSchedulerPackage())
+    }
+```
+
+- [ ] **Step 5: Register the receiver and permissions in `AndroidManifest.xml`**
+
+```xml
+<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+<uses-permission android:name="android.permission.WAKE_LOCK" />
+```
+
+Add inside `<application>`:
+
+```xml
+<receiver
+    android:name=".AlarmFireReceiver"
+    android:exported="false" />
+```
+
+- [ ] **Step 6: Make `MainActivity` force-wake the screen when launched for an alarm**
+
+`showWhenLocked`/`turnScreenOn` manifest attributes on their own weren't reliably honored on the test device's OEM power stack — an explicit `WakeLock` plus window flags, applied whenever the launching intent carries an `alarmId` extra, closed the gap. Because `MainActivity` uses `launchMode="singleTask"`, a relaunch while already running goes through `onNewIntent`, not `onCreate` — both must call the same wake logic:
+
+```kotlin
+package com.arribavagaso.app
+
+import android.content.Intent
+import android.os.Bundle
+import android.os.PowerManager
+import android.view.WindowManager
+import com.facebook.react.ReactActivity
+import com.facebook.react.ReactActivityDelegate
+import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
+import com.facebook.react.defaults.DefaultReactActivityDelegate
+
+class MainActivity : ReactActivity() {
+
+  override fun getMainComponentName(): String = "ArribaVagaso"
+
+  override fun createReactActivityDelegate(): ReactActivityDelegate =
+      DefaultReactActivityDelegate(this, mainComponentName, fabricEnabled)
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    wakeUpIfAlarmLaunch()
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    wakeUpIfAlarmLaunch()
+  }
+
+  private fun wakeUpIfAlarmLaunch() {
+    if (intent?.getStringExtra("alarmId") == null) return
+    window.addFlags(
+      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+        WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
+        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+    )
+    @Suppress("DEPRECATION")
+    val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+    @Suppress("DEPRECATION")
+    val wakeLock = powerManager.newWakeLock(
+      PowerManager.FULL_WAKE_LOCK or
+        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+        PowerManager.ON_AFTER_RELEASE,
+      "ArribaVagaso:AlarmWakeLock",
+    )
+    wakeLock.acquire(60_000L)
+  }
+}
+```
+
+(Also keep `android:showWhenLocked="true"` and `android:turnScreenOn="true"` on the `<activity>` tag in the manifest — belt-and-suspenders, cheap to keep even though the explicit WakeLock is what's load-bearing.)
+
+- [ ] **Step 7: Write the JS wrapper `src/native/AlarmScheduler.ts`**
 
 ```typescript
-import notifee, {
-  AndroidImportance,
-  TriggerType,
-  RepeatFrequency,
-  TimestampTrigger,
-} from '@notifee/react-native';
+import {NativeModules} from 'react-native';
+
+const {AlarmScheduler: Native} = NativeModules;
+
+export function canScheduleExactAlarms(): Promise<boolean> {
+  return Native.canScheduleExactAlarms();
+}
+
+export function openExactAlarmSettings(): Promise<void> {
+  return Native.openExactAlarmSettings();
+}
+
+export function schedule(alarmId: string, day: string, timestamp: number): Promise<void> {
+  return Native.schedule(alarmId, day, timestamp);
+}
+
+export function cancel(alarmId: string, day: string): Promise<void> {
+  return Native.cancel(alarmId, day);
+}
+
+export interface LaunchAlarm {
+  alarmId: string;
+  day: string;
+}
+
+export function getLaunchAlarm(): Promise<LaunchAlarm | null> {
+  return Native.getLaunchAlarm();
+}
+```
+
+- [ ] **Step 8: Write `src/alarms/scheduler.ts`**
+
+```typescript
+import * as AlarmScheduler from '../native/AlarmScheduler';
 import type {Alarm, Weekday} from '../types/Alarm';
 
 const WEEKDAY_INDEX: Record<Weekday, number> = {
@@ -765,23 +1019,27 @@ const WEEKDAY_INDEX: Record<Weekday, number> = {
   sat: 6,
 };
 
+const ALL_DAYS: Weekday[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
 export async function ensureExactAlarmPermission(): Promise<void> {
-  await notifee.requestPermission();
+  const granted = await AlarmScheduler.canScheduleExactAlarms();
+  if (!granted) {
+    await AlarmScheduler.openExactAlarmSettings();
+  }
 }
 
-function nextOccurrence(time: string, days: Weekday[]): Date {
+export function nextOccurrenceForDay(time: string, day: Weekday): Date {
   const [hour, minute] = time.split(':').map(Number);
   const now = new Date();
   for (let offset = 0; offset < 8; offset++) {
     const candidate = new Date(now);
     candidate.setDate(now.getDate() + offset);
     candidate.setHours(hour, minute, 0, 0);
-    const isMatchingDay = days.some(d => WEEKDAY_INDEX[d] === candidate.getDay());
-    if (isMatchingDay && candidate.getTime() > now.getTime()) {
+    if (candidate.getDay() === WEEKDAY_INDEX[day] && candidate.getTime() > now.getTime()) {
       return candidate;
     }
   }
-  throw new Error('No matching day found for alarm days: ' + days.join(','));
+  throw new Error('No matching day found for: ' + day);
 }
 
 export async function scheduleAlarm(alarm: Alarm): Promise<void> {
@@ -789,31 +1047,26 @@ export async function scheduleAlarm(alarm: Alarm): Promise<void> {
   if (!alarm.enabled) {
     return;
   }
-  const trigger: TimestampTrigger = {
-    type: TriggerType.TIMESTAMP,
-    timestamp: nextOccurrence(alarm.time, alarm.days).getTime(),
-    repeatFrequency: RepeatFrequency.WEEKLY,
-    alarmManager: {allowWhileIdle: true},
-  };
-  await notifee.createTriggerNotification(
-    {
-      id: alarm.id,
-      title: 'Arriba Vagaso',
-      body: `Alarma de ${alarm.time} — completá la meta de pasos para apagarla`,
-      android: {
-        channelId: 'alarms',
-        importance: AndroidImportance.HIGH,
-        asForegroundService: true,
-        fullScreenAction: {id: 'default'},
-        pressAction: {id: 'default'},
-      },
-    },
-    trigger,
-  );
+  for (const day of alarm.days) {
+    const timestamp = nextOccurrenceForDay(alarm.time, day).getTime();
+    await AlarmScheduler.schedule(alarm.id, day, timestamp);
+  }
+}
+
+// Called after a day's alarm fires, to keep that day's weekly cycle going.
+export async function rescheduleNextWeek(
+  alarmId: string,
+  day: Weekday,
+  time: string,
+): Promise<void> {
+  const timestamp = nextOccurrenceForDay(time, day).getTime();
+  await AlarmScheduler.schedule(alarmId, day, timestamp);
 }
 
 export async function cancelAlarm(alarmId: string): Promise<void> {
-  await notifee.cancelTriggerNotification(alarmId);
+  for (const day of ALL_DAYS) {
+    await AlarmScheduler.cancel(alarmId, day);
+  }
 }
 
 export async function rescheduleAll(alarms: Alarm[]): Promise<void> {
@@ -823,32 +1076,21 @@ export async function rescheduleAll(alarms: Alarm[]): Promise<void> {
 }
 ```
 
-- [ ] **Step 2: Create the Android notification channel on app start**
+- [ ] **Step 9: Manually verify on the real device**
 
-Add to `App.tsx` (near the top-level effect, created in Task 9 alongside navigation — for now just the channel creation, in a `useEffect` that runs once):
+Build a throwaway alarm object with `time` ~1 minute from now and today's weekday in `days`, call `ensureExactAlarmPermission()` then `scheduleAlarm`, lock the phone immediately, and confirm the screen wakes and `MainActivity` comes to front at the expected time with no user interaction.
 
-```typescript
-import notifee, {AndroidImportance} from '@notifee/react-native';
-
-useEffect(() => {
-  notifee.createChannel({
-    id: 'alarms',
-    name: 'Alarmas',
-    importance: AndroidImportance.HIGH,
-    sound: 'default',
-  });
-}, []);
-```
-
-- [ ] **Step 3: Manually verify on the real device**
-
-Build a throwaway alarm object with `time` set to 2 minutes from now and today's weekday in `days`, call `scheduleAlarm`, lock the phone, and confirm the full-screen notification fires at the expected time.
-
-- [ ] **Step 4: Commit**
+- [ ] **Step 10: Commit**
 
 ```bash
-git add src/alarms/scheduler.ts App.tsx
-git commit -m "Add notifee-based alarm scheduling"
+git add android/app/src/main/java/com/arribavagaso/app/AlarmFireReceiver.kt \
+        android/app/src/main/java/com/arribavagaso/app/AlarmSchedulerModule.kt \
+        android/app/src/main/java/com/arribavagaso/app/AlarmSchedulerPackage.kt \
+        android/app/src/main/java/com/arribavagaso/app/MainApplication.kt \
+        android/app/src/main/java/com/arribavagaso/app/MainActivity.kt \
+        android/app/src/main/AndroidManifest.xml \
+        src/native/AlarmScheduler.ts src/alarms/scheduler.ts
+git commit -m "Replace notifee alarm triggering with native AlarmManager + BroadcastReceiver"
 ```
 
 ---
@@ -1092,11 +1334,14 @@ git commit -m "Add boot receiver to relaunch app after interrupted alarm"
 **Files:**
 - Create: `src/screens/RingingScreen.tsx`
 - Modify: `App.tsx` (navigation + boot-resume check + notification-press handling)
+- Modify: `android/app/src/main/AndroidManifest.xml` (`MainActivity` needs `android:showWhenLocked="true"` and `android:turnScreenOn="true"`)
 - Test: manual, on real device
 
 **Interfaces:**
-- Consumes: `StepCounter` (Task 4), `RingingState` (Task 5), `mathQuiz` (Task 3), `react-native-sound`.
+- Consumes: `StepCounter` (Task 4), `RingingState` (Task 5), `mathQuiz` (Task 3), `react-native-sound`, `parseNotificationId`/`rescheduleNextWeek` (Task 6).
 - Produces: `RingingScreen` component, mounted with props `{alarmId: string; stepGoal: number; audioUri: string; onDismissed: () => void}`. Internally decides step-vs-math mode via `StepCounter.isAvailable()`.
+
+> **Why the manifest change:** manual device testing showed the full-screen notification intent *does* bring `MainActivity` to focus over a locked screen (confirmed via `dumpsys` window-focus logs) but nothing becomes visible without `showWhenLocked` — a secure keyguard still covers the activity unless it explicitly opts out of that restriction. `turnScreenOn` additionally wakes a sleeping/off screen so the alarm doesn't stay invisible behind a blank display.
 
 - [ ] **Step 1: Write `src/screens/RingingScreen.tsx`**
 
@@ -1261,16 +1506,23 @@ import notifee, {EventType} from '@notifee/react-native';
 import * as RingingState from './src/native/RingingState';
 import * as StepCounter from './src/native/StepCounter';
 import {loadAlarms} from './src/storage/alarmStore';
+import {parseNotificationId, rescheduleNextWeek} from './src/alarms/scheduler';
 import RingingScreen from './src/screens/RingingScreen';
 import AlarmListScreen from './src/screens/AlarmListScreen';
 
 async function beginRinging(
-  alarmId: string,
+  notificationId: string,
   setRinging: (s: RingingState.RingingStateData) => void,
 ) {
+  const parsed = parseNotificationId(notificationId);
+  if (!parsed) return;
+  const {alarmId, day} = parsed;
   const alarms = await loadAlarms();
   const alarm = alarms.find(a => a.id === alarmId);
   if (!alarm) return;
+  // Keep this day's weekly cycle going — this specific trigger was one-shot
+  // (see Task 6's note on why notifee's own WEEKLY repeat isn't used).
+  await rescheduleNextWeek(alarmId, day, alarm.time);
   const useMathFallback = !(await StepCounter.isAvailable());
   const state: RingingState.RingingStateData = {
     alarmId: alarm.id,
@@ -1294,9 +1546,9 @@ export default function App() {
       }
       // Cold start via tapping/launch from the alarm notification itself.
       notifee.getInitialNotification().then(initial => {
-        const alarmId = initial?.notification?.id;
-        if (alarmId) {
-          beginRinging(alarmId, setRinging);
+        const notificationId = initial?.notification?.id;
+        if (notificationId) {
+          beginRinging(notificationId, setRinging);
         }
       });
     });
