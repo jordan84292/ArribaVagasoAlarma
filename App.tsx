@@ -1,7 +1,5 @@
 /**
- * Sample React Native App
- * https://github.com/facebook/react-native
- *
+ * Arriba Vagaso
  * @format
  */
 
@@ -12,13 +10,18 @@ import {
   SafeAreaProvider,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
+import { NavigationContainer } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import * as StepCounter from './src/native/StepCounter';
 import * as RingingState from './src/native/RingingState';
 import * as AlarmScheduler from './src/native/AlarmScheduler';
 import { loadAlarms, saveAlarm } from './src/storage/alarmStore';
 import { scheduleAlarm, ensureExactAlarmPermission, nextOccurrenceForDay, rescheduleNextWeek } from './src/alarms/scheduler';
 import RingingScreen from './src/screens/RingingScreen';
+import AlarmListScreen from './src/screens/AlarmListScreen';
 import type { Weekday } from './src/types/Alarm';
+
+const Stack = createNativeStackNavigator();
 
 async function beginRinging(
   alarmId: string,
@@ -98,19 +101,29 @@ function App() {
           onDismissed={onDismissed}
         />
       ) : (
-        <AppContent />
+        <NavigationContainer>
+          <Stack.Navigator screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="AlarmList" component={AlarmListScreen} />
+            <Stack.Screen name="AlarmForm" component={AlarmFormStub} />
+            <Stack.Screen name="Debug" component={DebugScreen} />
+          </Stack.Navigator>
+        </NavigationContainer>
       )}
     </SafeAreaProvider>
   );
 }
 
-function AppContent() {
+// TEMPORARY: AlarmFormScreen doesn't exist until Task 11.
+function AlarmFormStub() {
+  return null;
+}
+
+function DebugScreen() {
   const safeAreaInsets = useSafeAreaInsets();
   const [steps, setSteps] = useState<number | null>(null);
   const [available, setAvailable] = useState<boolean | null>(null);
 
   // TEMPORARY debug UI for Task 4 (native step counter) manual verification.
-  // Removed in Task 9 once RingingScreen exists.
   async function testStepCounter() {
     if (Platform.OS === 'android') {
       await PermissionsAndroid.request(
@@ -127,7 +140,7 @@ function AppContent() {
   const [ringingState, setRingingState] = useState<string>('-');
 
   // TEMPORARY debug UI for Task 5 (native ringing-state module) manual
-  // verification. Removed in Task 9 once App.tsx wires this in for real.
+  // verification.
   async function testSetRingingState() {
     await RingingState.setState({
       alarmId: 'debug-alarm',
@@ -145,10 +158,7 @@ function AppContent() {
     setRingingState(JSON.stringify(await RingingState.getState()));
   }
 
-  // TEMPORARY debug UI for Task 6 (notifee scheduling) manual verification.
-  // Removed in Task 9/10 once real alarm screens exist. Split into two steps
-  // so granting the exact-alarm permission (which detours to Settings and
-  // back) doesn't eat into the "2 minutes from now" the second button computes.
+  // TEMPORARY debug UI for Task 6 (alarm scheduling) manual verification.
   async function testEnsureAlarmPermission() {
     await ensureExactAlarmPermission();
   }
