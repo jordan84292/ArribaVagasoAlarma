@@ -42,6 +42,7 @@ async function beginRinging(
   const useMathFallback = !(await StepCounter.isAvailable());
   const state: RingingState.RingingStateData = {
     alarmId: alarm.id,
+    day,
     stepGoal: alarm.stepGoal,
     audioUri: alarm.audioUri,
     useMathFallback,
@@ -98,6 +99,24 @@ function App() {
         // leaves this persisted state behind). Idempotent if already running.
         RingingServiceControl.start(existing.stepGoal, existing.audioUri);
         setRinging(existing);
+        // This branch bypasses beginRinging entirely, which is the ONLY
+        // other place rescheduleNextWeek gets called — without this, any
+        // ring that reaches this safety net (any teardown that skips
+        // RingingService.stopRinging(), e.g. a force-stop or the OS
+        // reclaiming the process) leaves that weekday permanently
+        // un-rearmed, and since this same stale persisted state keeps
+        // matching on every later app-active check, every subsequent
+        // weekday's ring falls into this branch too — silently killing the
+        // whole alarm for good after just one abnormal dismissal.
+        if (existing.day !== ONCE_TAG) {
+          loadAlarms().then(alarms => {
+            const alarm = alarms.find(a => a.id === existing.alarmId);
+            if (!alarm) return;
+            rescheduleNextWeek(existing.alarmId, existing.day as Weekday, alarm.time).catch(e => {
+              console.warn('Safety-net reschedule failed for', existing.alarmId, existing.day, e);
+            });
+          });
+        }
         return;
       }
       // Cold start, or a still-running app brought back via onNewIntent, from
@@ -109,8 +128,14 @@ function App() {
           // Android wipes every AlarmManager entry on reboot, and nothing
           // else restores them — BootReceiver launches this same cold-start
           // path specifically so this branch runs and re-arms whatever is
-          // still enabled in storage.
-          loadAlarms().then(rescheduleAll);
+          // still enabled in storage. Also runs on every ordinary
+          // background->active transition (see checkTrigger above), not
+          // just reboot — caught explicitly so a transient failure (e.g.
+          // exact-alarm permission revoked by the OS) logs instead of
+          // becoming a silent unhandled rejection.
+          loadAlarms()
+            .then(rescheduleAll)
+            .catch(e => console.warn('rescheduleAll failed', e));
         }
       });
     });

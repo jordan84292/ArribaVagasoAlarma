@@ -70,9 +70,20 @@ export function nextOccurrenceOnce(time: string): Date {
   return candidate;
 }
 
+// Thrown when some (not all) of an alarm's configured days failed to
+// schedule natively — the remaining days were still armed, unlike a total
+// failure. Callers should treat this as "partially armed, tell the user"
+// rather than "nothing happened."
+export class PartialScheduleError extends Error {
+  constructor(public readonly failedDays: Weekday[]) {
+    super(`Failed to schedule: ${failedDays.join(', ')}`);
+    this.name = 'PartialScheduleError';
+  }
+}
+
 export async function scheduleAlarm(alarm: Alarm): Promise<void> {
-  await cancelAlarm(alarm.id);
   if (!alarm.enabled) {
+    await cancelAlarm(alarm.id);
     return;
   }
   // Checked here (not just left to throw) because on Android 13+ this
@@ -80,19 +91,33 @@ export async function scheduleAlarm(alarm: Alarm): Promise<void> {
   // screen the user has to visit — surfacing it as a typed error lets the
   // caller show a clear message and open that screen, instead of the native
   // SecurityException crashing the save with no indication why the alarm
-  // was never actually armed.
+  // was never actually armed. Checked BEFORE cancelAlarm() below — a denied
+  // permission used to still wipe every previously-armed day for this alarm
+  // (including days rescheduleNextWeek had just re-armed) before throwing,
+  // silently disarming an alarm that was working until that exact moment.
   const granted = await AlarmScheduler.canScheduleExactAlarms();
   if (!granted) {
     throw new ExactAlarmPermissionError();
   }
+  await cancelAlarm(alarm.id);
   if (alarm.days.length === 0) {
     const timestamp = nextOccurrenceOnce(alarm.time).getTime();
     await AlarmScheduler.schedule(alarm.id, ONCE_TAG, timestamp);
     return;
   }
+  // Per-day errors don't abort the loop — one bad native call used to strand
+  // every day after it in `alarm.days` with nothing scheduled, silently.
+  const failedDays: Weekday[] = [];
   for (const day of alarm.days) {
-    const timestamp = nextOccurrenceForDay(alarm.time, day).getTime();
-    await AlarmScheduler.schedule(alarm.id, day, timestamp);
+    try {
+      const timestamp = nextOccurrenceForDay(alarm.time, day).getTime();
+      await AlarmScheduler.schedule(alarm.id, day, timestamp);
+    } catch {
+      failedDays.push(day);
+    }
+  }
+  if (failedDays.length > 0) {
+    throw new PartialScheduleError(failedDays);
   }
 }
 
@@ -113,7 +138,13 @@ export async function cancelAlarm(alarmId: string): Promise<void> {
 }
 
 export async function rescheduleAll(alarms: Alarm[]): Promise<void> {
+  // One alarm's failure (e.g. a transient permission/native error) used to
+  // abort rescheduling for every other alarm still left in this loop.
   for (const alarm of alarms) {
-    await scheduleAlarm(alarm);
+    try {
+      await scheduleAlarm(alarm);
+    } catch (e) {
+      console.warn(`rescheduleAll: failed to (re)schedule alarm ${alarm.id}`, e);
+    }
   }
 }

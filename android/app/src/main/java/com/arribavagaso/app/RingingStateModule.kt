@@ -17,6 +17,7 @@ class RingingStateModule(reactContext: ReactApplicationContext) :
     @ReactMethod
     fun setState(
         alarmId: String,
+        day: String,
         stepGoal: Double,
         audioUri: String,
         useMathFallback: Boolean,
@@ -24,6 +25,7 @@ class RingingStateModule(reactContext: ReactApplicationContext) :
     ) {
         val json = JSONObject()
         json.put("alarmId", alarmId)
+        json.put("day", day)
         json.put("stepGoal", stepGoal)
         json.put("audioUri", audioUri)
         json.put("useMathFallback", useMathFallback)
@@ -47,6 +49,11 @@ class RingingStateModule(reactContext: ReactApplicationContext) :
         val json = JSONObject(raw)
         val map = Arguments.createMap()
         map.putString("alarmId", json.getString("alarmId"))
+        // optString guards against reading state written by a previous app
+        // version that didn't persist "day" yet — falls back to the
+        // once-alarm tag so the safety-net reschedule path in App.tsx skips
+        // rescheduling rather than crashing on a missing field.
+        map.putString("day", json.optString("day", "once"))
         map.putDouble("stepGoal", json.getDouble("stepGoal"))
         map.putString("audioUri", json.getString("audioUri"))
         map.putBoolean("useMathFallback", json.getBoolean("useMathFallback"))

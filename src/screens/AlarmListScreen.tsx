@@ -1,10 +1,11 @@
 import React, {useCallback, useState} from 'react';
-import {View, Text, StyleSheet, FlatList, Switch, TouchableOpacity} from 'react-native';
+import {View, Text, StyleSheet, FlatList, Switch, TouchableOpacity, Alert} from 'react-native';
 import {useFocusEffect} from '@react-navigation/native';
 import type {Alarm} from '../types/Alarm';
 import {loadAlarms, saveAlarm} from '../storage/alarmStore';
 import {scheduleAlarm, cancelAlarm} from '../alarms/scheduler';
-import {formatTime12, isNightHour, isCurrentlyNight} from '../utils/time';
+import * as AlarmScheduler from '../native/AlarmScheduler';
+import {formatTime12, formatFiredAt, isNightHour, isCurrentlyNight} from '../utils/time';
 import {getDayNightTheme} from '../theme/dayNightTheme';
 import SkyIllustration from '../components/SkyIllustration';
 
@@ -32,9 +33,14 @@ function formatDays(days: Alarm['days']): string {
 
 export default function AlarmListScreen({navigation}: any) {
   const [alarms, setAlarms] = useState<Alarm[]>([]);
+  const [lastFired, setLastFired] = useState<AlarmScheduler.LastFired | null>(null);
 
   const refresh = useCallback(() => {
     loadAlarms().then(setAlarms);
+    // Self-service diagnostic: if an alarm is ever reported as silent again,
+    // this tells the user (without needing adb) whether AlarmManager
+    // actually fired it at all versus it never having gone off.
+    AlarmScheduler.getLastFired().then(setLastFired);
   }, []);
 
   useFocusEffect(refresh);
@@ -42,10 +48,21 @@ export default function AlarmListScreen({navigation}: any) {
   async function toggle(alarm: Alarm) {
     const updated = {...alarm, enabled: !alarm.enabled};
     await saveAlarm(updated);
-    if (updated.enabled) {
-      await scheduleAlarm(updated);
-    } else {
-      await cancelAlarm(updated.id);
+    try {
+      if (updated.enabled) {
+        await scheduleAlarm(updated);
+      } else {
+        await cancelAlarm(updated.id);
+      }
+    } catch (e) {
+      // scheduleAlarm/cancelAlarm failing here used to be an unhandled
+      // promise rejection — the switch would flip in the UI while the
+      // alarm silently stayed unarmed with nothing telling the user.
+      Alert.alert(
+        'No se pudo actualizar la alarma',
+        'Puede que falte el permiso de "Alarmas y recordatorios" en Ajustes — abrí esta alarma y volvé a guardarla.',
+      );
+      console.warn('toggle: scheduleAlarm/cancelAlarm failed for', updated.id, e);
     }
     refresh();
   }
@@ -88,6 +105,12 @@ export default function AlarmListScreen({navigation}: any) {
             </View>
           ) : null}
         </View>
+
+        <Text style={[styles.diagnostic, {color: theme.subtext}]}>
+          {lastFired
+            ? `Última vez que sonó de verdad: ${formatFiredAt(lastFired.timestamp)}`
+            : 'Todavía no sonó ninguna alarma en este equipo'}
+        </Text>
 
         <Text style={[styles.sectionLabel, {color: theme.subtext}]}>
           Mis alarmas
@@ -157,6 +180,7 @@ const styles = StyleSheet.create({
   nextAlarmLabel: {fontSize: 13},
   nextAlarmTime: {fontSize: 38, fontWeight: 'bold', marginTop: 2, width: 260},
   greeting: {fontSize: 14, marginTop: 2},
+  diagnostic: {fontSize: 12, marginTop: 12},
   sectionLabel: {fontSize: 14, marginTop: 24, marginBottom: 8},
   list: {paddingBottom: 24},
   row: {
