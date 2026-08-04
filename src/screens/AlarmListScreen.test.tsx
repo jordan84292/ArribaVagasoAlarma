@@ -17,5 +17,5 @@ test('renders each stored alarm time', async () => {
     {id: '1', time: '07:00', days: ['mon'], enabled: true, audioUri: '', stepGoal: 50},
   ]);
   const {findAllByText} = await render(<AlarmListScreen navigation={{navigate: jest.fn()}} />);
-  expect((await findAllByText('07:00')).length).toBeGreaterThan(0);
+  expect((await findAllByText('7:00 AM')).length).toBeGreaterThan(0);
 });

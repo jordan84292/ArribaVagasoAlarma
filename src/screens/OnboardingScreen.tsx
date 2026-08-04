@@ -41,7 +41,13 @@ export default function OnboardingScreen({navigation}: any) {
     navigation.replace('AlarmList');
   }
 
-  const canContinue = exactAlarmGranted === true;
+  // Battery optimization is gated too, not just "muy recomendado" — an app
+  // Android is still allowed to background-restrict can have its exact
+  // alarms silently dropped even though SCHEDULE_EXACT_ALARM is granted;
+  // this is the single most common real-world cause of "the alarm just
+  // didn't ring" reports and it's a free one-tap grant, so there's no good
+  // reason to let the user skip past it.
+  const canContinue = exactAlarmGranted === true && batteryUnrestricted === true;
 
   async function openMotoActions() {
     const opened = await MotoActions.openChopChopSettings();
@@ -167,7 +173,11 @@ export default function OnboardingScreen({navigation}: any) {
           />
           {!canContinue ? (
             <Text style={[styles.continueHint, {color: theme.subtext}]}>
-              Activá "Alarmas y recordatorios" para continuar.
+              {!exactAlarmGranted && !batteryUnrestricted
+                ? 'Activá "Alarmas y recordatorios" y "Optimización de batería" para continuar.'
+                : !exactAlarmGranted
+                ? 'Activá "Alarmas y recordatorios" para continuar.'
+                : 'Activá "Optimización de batería" para continuar.'}
             </Text>
           ) : null}
         </View>

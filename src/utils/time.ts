@@ -25,3 +25,16 @@ export function isNightHour(time: string): boolean {
 export function isCurrentlyNight(): boolean {
   return isNightHour(String(new Date().getHours()).padStart(2, '0') + ':00');
 }
+
+// Used for the "última vez que sonó" diagnostic (AlarmListScreen) — reuses
+// formatTime12 so it reads consistently with the rest of the app instead of
+// falling back to a locale-dependent Date.toLocaleString() format.
+export function formatFiredAt(timestamp: number): string {
+  const date = new Date(timestamp);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const time = formatTime12(`${hh}:${mm}`);
+  const day = String(date.getDate()).padStart(2, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${day}/${month} ${time}`;
+}
